@@ -150,9 +150,9 @@ pub struct Licence {
 }
 
 #[derive(Debug, Deserialize)]
-struct LicencePayload {
+pub struct LicencePayload {
     #[serde(default)]
-    licences: Vec<Licence>,
+    pub(crate) licences: Vec<Licence>,
 }
 
 /// Client for catalogue-related API endpoints.
@@ -186,7 +186,7 @@ impl CatalogueApi {
         let mut template =
             RequestTemplate::new(Method::GET, self.endpoint("vocabularies/licences")?);
         if let Some(scope) = scope {
-            template = template.with_query_pair("scope", scope.to_string());
+            template = template.with_query_pair("scope", scope);
         }
         let payload: LicencePayload = self.http.execute_typed(&template).await?;
         Ok(payload.licences)
@@ -226,10 +226,10 @@ impl CatalogueApi {
             template = template.with_query_pair("sortby", sort_by.as_str());
         }
         if let Some(query) = &request.query {
-            template = template.with_query_pair("q", query.clone());
+            template = template.with_query_pair("q", query);
         }
         for keyword in &request.keywords {
-            template = template.with_query_pair("kw", keyword.clone());
+            template = template.with_query_pair("kw", keyword);
         }
 
         let response = self

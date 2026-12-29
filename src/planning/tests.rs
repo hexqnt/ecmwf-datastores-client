@@ -263,6 +263,70 @@ fn calendar_estimates_preserve_duplicates_and_all_month_lengths() {
     assert_eq!(plan.estimated_items(), Some(expected));
 }
 
+#[test]
+fn calendar_profiles_preserve_their_exact_temporal_fields() {
+    for (dataset, day_count) in [
+        ("reanalysis-era5-single-levels", 31),
+        ("reanalysis-era5-land", 29),
+    ] {
+        let request = PlanningRequest::new(collection(dataset), selection(json!({})))
+            .with_time_range(
+                TimeRange::new(
+                    date("2024-02-01"),
+                    date("2024-02-29"),
+                    [time("12:15"), time("00:00")],
+                )
+                .unwrap(),
+            );
+        let plan = Planner::new().plan_locally(&request).unwrap();
+        let fields = plan.requests()[0].selection().as_map();
+        assert_eq!(fields["year"], json!(["2024"]));
+        assert_eq!(fields["month"], json!(["02"]));
+        assert_eq!(fields["day"].as_array().unwrap().len(), day_count);
+        assert_eq!(fields["time"], json!(["12:15", "00:00"]));
+        assert_eq!(plan.estimated_items(), Some(58));
+    }
+
+    let request = PlanningRequest::new(
+        collection("reanalysis-era5-single-levels-monthly-means"),
+        selection(json!({"time": ["06:00", "00:00"]})),
+    )
+    .with_time_range(TimeRange::new(date("2024-02-01"), date("2024-02-29"), []).unwrap());
+    let plan = Planner::new().plan_locally(&request).unwrap();
+    assert_eq!(
+        plan.requests()[0].selection().as_map(),
+        json!({"year": ["2024"], "month": ["02"], "time": ["06:00", "00:00"]})
+            .as_object()
+            .unwrap()
+    );
+}
+
+#[test]
+fn equal_calendar_axes_keep_the_existing_split_order() {
+    let request = PlanningRequest::new(
+        collection("reanalysis-era5-single-levels"),
+        selection(json!({
+            "year": ["2023", "2024"],
+            "month": ["01", "02"],
+            "day": ["01"],
+            "time": ["00:00"],
+            "variable": ["a", "b"]
+        })),
+    );
+    let plan = Planner::new()
+        .with_max_items(NonZeroUsize::new(4).unwrap())
+        .plan_locally(&request)
+        .unwrap();
+    assert_eq!(plan.requests().len(), 2);
+    for (part, year) in plan.requests().iter().zip(["2023", "2024"]) {
+        let fields = part.selection().as_map();
+        assert_eq!(fields["year"], json!([year]));
+        assert_eq!(fields["month"], json!(["01", "02"]));
+        assert_eq!(fields["variable"], json!(["a", "b"]));
+        assert_eq!(part.estimated_items(), Some(4));
+    }
+}
+
 async fn respond(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
     stream
         .write_all(

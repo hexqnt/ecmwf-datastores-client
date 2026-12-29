@@ -11,12 +11,6 @@ struct Fixture {
     parts: Vec<PathBuf>,
 }
 
-struct WorkingSet {
-    _directory: TempDir,
-    output: PathBuf,
-    parts: Vec<PathBuf>,
-}
-
 impl Fixture {
     fn working_set(&self) -> WorkingSet {
         let directory = tempfile::tempdir().expect("benchmark directory can be created");
@@ -37,6 +31,12 @@ impl Fixture {
             parts,
         }
     }
+}
+
+struct WorkingSet {
+    _directory: TempDir,
+    output: PathBuf,
+    parts: Vec<PathBuf>,
 }
 
 fn grib_fixture(part_count: usize, part_size: usize) -> Fixture {

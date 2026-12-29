@@ -10,7 +10,7 @@ use url::Url;
 use crate::{
     catalogue::Link,
     error::{Error, Result},
-    http::{HttpClient, JsonResponse, RequestTemplate},
+    http::{HttpClient, JsonResponse, RequestTemplate, resolve_link},
     id::JobId,
 };
 
@@ -160,19 +160,14 @@ impl Job {
         self.child_url("results")
     }
     fn results_url_from_links(&self, links: &[Link]) -> Result<Url> {
-        let mut matches = links
-            .iter()
-            .filter(|link| link.rel.as_deref() == Some("results"));
-        let Some(first) = matches.next() else {
-            return self.child_url("results");
-        };
-        if matches.next().is_some() {
-            return Err(Error::link("results"));
-        }
-        Ok(self
-            .url
-            .join(&first.href)
-            .or_else(|_| Url::parse(&first.href))?)
+        resolve_link(
+            &self.url,
+            "results",
+            links
+                .iter()
+                .map(|link| (link.rel.as_deref(), Some(link.href.as_str()))),
+        )?
+        .map_or_else(|| self.child_url("results"), Ok)
     }
 
     async fn poll(&mut self) -> Result<JobDetails> {
@@ -208,9 +203,7 @@ impl Job {
 
     /// Fetches the current typed job response without waiting.
     pub async fn details(&self) -> Result<JobDetails> {
-        self.http
-            .execute_typed(&self.request_template(JobResponseKind::Details))
-            .await
+        self.fetch_details(JobResponseKind::Details).await
     }
 
     /// Fetches the current job response as JSON without parsing it into [`JobDetails`].
@@ -338,7 +331,7 @@ impl Job {
             .http
             .execute(&self.request_template(JobResponseKind::Minimal))
             .await?;
-        self.results_from_response(&response).await
+        self.results_from_url(self.results_url(&response)?).await
     }
     /// Checks readiness in one request; failed jobs return [`Error::JobFailed`].
     pub async fn results_ready(&self) -> Result<bool> {
@@ -350,10 +343,6 @@ impl Job {
         let response = self.http.execute(&template).await?;
         let payload: ResultsPayload = response.parse()?;
         JobResults::new(&response, self.http.clone(), payload.asset.value)
-    }
-    async fn results_from_response(&self, job_response: &JsonResponse) -> Result<JobResults> {
-        let results_url = self.results_url(job_response)?;
-        self.results_from_url(results_url).await
     }
 }
 

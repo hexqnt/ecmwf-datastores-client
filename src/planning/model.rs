@@ -230,7 +230,7 @@ impl TimeRange {
     pub(super) fn provider_times(&self) -> impl Iterator<Item = String> + '_ {
         self.times
             .iter()
-            .map(|time| time.format("%H:%M").to_string())
+            .map(|time| format!("{:02}:{:02}", time.hour(), time.minute()))
     }
 }
 

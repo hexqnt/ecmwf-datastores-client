@@ -115,8 +115,9 @@ impl Asset {
     /// Dropping the stream stops the transfer. Use [`Self::download_to`] when
     /// size verification and replacement of the target file are needed.
     pub async fn byte_stream(&self) -> Result<impl Stream<Item = Result<bytes::Bytes>> + Send> {
+        let mut budget = self.http.download_attempt_budget();
         Ok(self
-            .open_response(None)
+            .open_response_with_budget(None, &mut budget)
             .await?
             .bytes_stream()
             .map(|chunk| chunk.map_err(|err| Error::Http(err.without_url()))))
@@ -201,10 +202,6 @@ impl Asset {
         }
     }
 
-    async fn open_response(&self, resume: Option<ResumeRequest<'_>>) -> Result<reqwest::Response> {
-        let mut budget = self.http.download_attempt_budget();
-        self.open_response_with_budget(resume, &mut budget).await
-    }
     async fn open_response_with_budget(
         &self,
         resume: Option<ResumeRequest<'_>>,
@@ -214,23 +211,19 @@ impl Asset {
             .for_asset()
             .with_log_messages(false);
         let is_resume = resume.is_some();
-        let response = if let Some(resume) = resume {
+        let allowed_status = if let Some(resume) = resume {
             let range = HeaderValue::from_str(&format!("bytes={}-", resume.offset))
                 .map_err(|err| Error::Download(format!("invalid byte range: {err}")))?;
             template = template.with_header(RANGE, range);
             template = template.with_header(IF_RANGE, resume.validator.clone());
-            self.http
-                .execute_raw_allowing_with_budget(
-                    &template,
-                    Some(StatusCode::RANGE_NOT_SATISFIABLE),
-                    budget,
-                )
-                .await
+            Some(StatusCode::RANGE_NOT_SATISFIABLE)
         } else {
-            self.http
-                .execute_raw_allowing_with_budget(&template, None, budget)
-                .await
-        }?;
+            None
+        };
+        let response = self
+            .http
+            .execute_raw_allowing_with_budget(&template, allowed_status, budget)
+            .await?;
         if !is_resume && response.status() != StatusCode::OK {
             return Err(Error::Download(format!(
                 "unexpected HTTP status {} for a complete asset request",

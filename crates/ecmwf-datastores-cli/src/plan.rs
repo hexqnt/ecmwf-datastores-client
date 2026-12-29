@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use ecmwf_datastores_client::{
     Client, CollectionId, RequestCost, Selection,
-    planning::{CostingOutcome, Planner},
+    planning::{self, CostingOutcome},
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -57,14 +57,14 @@ impl<'a> PlanSummary<'a> {
                 .enumerate()
                 .map(|(index, request)| PlanEntry {
                     number: index + 1,
-                    estimated_items: request.estimated_items,
-                    provider_cost: request.provider_cost.as_ref(),
+                    estimated_items: request.estimated_items(),
+                    provider_cost: request.provider_cost(),
                     output: &request.output,
-                    request: &request.selection,
+                    request: request.selection(),
                 })
                 .collect(),
             estimated_items: requests.iter().try_fold(0_usize, |total, request| {
-                total.checked_add(request.estimated_items?)
+                total.checked_add(request.estimated_items()?)
             }),
         }
     }
@@ -75,11 +75,7 @@ impl<'a> PlanSummary<'a> {
 pub struct PlannedRequest {
     output: PathBuf,
 
-    selection: Selection,
-
-    provider_cost: Option<RequestCost>,
-
-    estimated_items: Option<usize>,
+    request: planning::PlannedRequest,
 }
 
 impl PlannedRequest {
@@ -90,17 +86,17 @@ impl PlannedRequest {
 
     /// Returns the exact selection sent to CDS.
     pub const fn selection(&self) -> &Selection {
-        &self.selection
+        self.request.selection()
     }
 
     /// Returns the server-side cost estimate used to build the plan, when available.
     pub const fn provider_cost(&self) -> Option<&RequestCost> {
-        self.provider_cost.as_ref()
+        self.request.provider_cost()
     }
 
     /// Returns the estimated Cartesian item count.
     pub const fn estimated_items(&self) -> Option<usize> {
-        self.estimated_items
+        self.request.estimated_items()
     }
 }
 
@@ -123,13 +119,13 @@ fn part_path(base: &Path, index: usize, total: usize) -> PathBuf {
 
 /// Expands and partitions a validated retrieval specification locally.
 pub fn build_plan(spec: &RetrievalSpec) -> Result<Vec<PlannedRequest>> {
-    let plan = configured_planner(spec).plan_locally(&spec.planning_request())?;
+    let plan = spec.planner().plan_locally(spec.as_planning_request())?;
     Ok(finish_plan(spec, plan.into_requests()))
 }
 
 fn finish_plan(
     spec: &RetrievalSpec,
-    requests: Vec<ecmwf_datastores_client::planning::PlannedRequest>,
+    requests: Vec<planning::PlannedRequest>,
 ) -> Vec<PlannedRequest> {
     let base_output = requested_output(
         spec,
@@ -139,14 +135,9 @@ fn finish_plan(
     requests
         .into_iter()
         .enumerate()
-        .map(|(index, request)| {
-            let (selection, estimated_items, provider_cost) = request.into_parts();
-            PlannedRequest {
-                selection,
-                estimated_items,
-                provider_cost,
-                output: part_path(&base_output, index, total),
-            }
+        .map(|(index, request)| PlannedRequest {
+            request,
+            output: part_path(&base_output, index, total),
         })
         .collect()
 }
@@ -160,34 +151,34 @@ pub fn final_output(spec: &RetrievalSpec, requests: &[PlannedRequest]) -> PathBu
 }
 
 fn default_output(spec: &RetrievalSpec, request: Option<&Map<String, Value>>) -> PathBuf {
-    let extension = request
-        .and_then(|request| request.get("download_format"))
+    PathBuf::from(format!("{}.{}", spec.dataset(), output_extension(request)))
+}
+
+fn output_extension(request: Option<&Map<String, Value>>) -> &str {
+    let Some(request) = request else { return "bin" };
+    if request
+        .get("download_format")
         .and_then(Value::as_str)
-        .filter(|format| *format != "unarchived")
-        .map_or_else(
-            || {
-                request
-                    .and_then(|request| {
-                        request.get("data_format").or_else(|| request.get("format"))
-                    })
-                    .and_then(Value::as_str)
-                    .map_or("bin", |format| match format {
-                        "netcdf" | "netcdf_legacy" => "nc",
-                        "grib" => "grib",
-                        other
-                            if !other.is_empty()
-                                && other
-                                    .bytes()
-                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
-                        {
-                            other
-                        }
-                        _ => "bin",
-                    })
-            },
-            |_| "zip",
-        );
-    PathBuf::from(format!("{}.{}", spec.dataset(), extension))
+        .is_some_and(|format| format != "unarchived")
+    {
+        return "zip";
+    }
+    match request
+        .get("data_format")
+        .or_else(|| request.get("format"))
+        .and_then(Value::as_str)
+    {
+        Some("netcdf" | "netcdf_legacy") => "nc",
+        Some(format)
+            if !format.is_empty()
+                && format
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+        {
+            format
+        }
+        _ => "bin",
+    }
 }
 
 fn requested_output(spec: &RetrievalSpec, request: Option<&Map<String, Value>>) -> PathBuf {
@@ -195,19 +186,15 @@ fn requested_output(spec: &RetrievalSpec, request: Option<&Map<String, Value>>) 
         .map_or_else(|| default_output(spec, request), Path::to_path_buf)
 }
 
-fn configured_planner(spec: &RetrievalSpec) -> Planner {
-    Planner::new()
-        .with_max_items(spec.max_items())
-        .with_max_requests(spec.max_requests())
-}
-
 /// Builds a plan using provider costs with an automatic local fallback.
 pub async fn build_adaptive_plan(
     spec: &RetrievalSpec,
     client: &Client,
 ) -> Result<(Vec<PlannedRequest>, CostingOutcome)> {
-    let planner = configured_planner(spec);
-    let outcome = planner.plan(client, &spec.planning_request()).await?;
+    let outcome = spec
+        .planner()
+        .plan(client, spec.as_planning_request())
+        .await?;
     let (plan, costing) = outcome.into_parts();
     Ok((finish_plan(spec, plan.into_requests()), costing))
 }
@@ -255,17 +242,27 @@ pressure_level = ["500"]
     }
 
     #[test]
-    fn unsafe_format_does_not_affect_default_output_path() {
-        let spec = RetrievalSpec::parse(
-            r#"
-dataset = "future-dataset"
-[request]
-data_format = "../../outside"
-"#,
-        )
-        .unwrap();
-        let plan = build_plan(&spec).unwrap();
-        assert_eq!(plan[0].output(), Path::new("future-dataset.bin"));
+    fn assigns_safe_default_output_extensions() {
+        for (request, extension) in [
+            ("data_format = '../../outside'", "bin"),
+            ("data_format = 'netcdf'", "nc"),
+            ("format = 'grib'", "grib"),
+            ("data_format = 'netcdf_legacy'", "nc"),
+            ("data_format = ['netcdf']\nformat = 'grib'", "bin"),
+            ("download_format = ''\ndata_format = 'netcdf'", "zip"),
+            (
+                "download_format = 'unarchived'\ndata_format = 'netcdf'",
+                "nc",
+            ),
+        ] {
+            let source = format!("dataset = 'future-dataset'\n[request]\n{request}\n");
+            let spec = RetrievalSpec::parse(&source).unwrap();
+            let plan = build_plan(&spec).unwrap();
+            assert_eq!(
+                plan[0].output(),
+                Path::new(&format!("future-dataset.{extension}"))
+            );
+        }
     }
 
     #[test]

@@ -10,9 +10,9 @@ use crate::{
     http::{HttpClient, RetryPolicy},
     id::{CollectionId, JobId, LicenceId},
     processing::{
-        DEFAULT_WAIT_TIMEOUT, ExistingTarget, Job, JobDetails, JobReceipt, JobResults, JobsPage,
-        JobsRequest, ProcessDefinition, ProcessList, ProcessListRequest, ProcessingApi,
-        ProcessingConfig, RequestCost,
+        ExistingTarget, Job, JobDetails, JobReceipt, JobResults, JobsPage, JobsRequest,
+        ProcessDefinition, ProcessList, ProcessListRequest, ProcessingApi, ProcessingConfig,
+        RequestCost,
     },
     profile::ProfileApi,
     selection::Selection,
@@ -34,11 +34,7 @@ pub struct Client {
 impl Client {
     /// Builds a client from an explicit endpoint and optional API key.
     pub fn new(endpoint: Url, api_key: Option<ApiKey>) -> Result<Self> {
-        let mut builder = Self::builder(endpoint);
-        if let Some(api_key) = api_key {
-            builder = builder.api_key(api_key);
-        }
-        builder.build()
+        Self::from_credentials(Credentials::new(endpoint, api_key))
     }
 
     /// Restores a job handle from a saved identifier without a network request.
@@ -271,11 +267,9 @@ pub struct ClientBuilder {
 
     verify_tls: bool,
 
-    wait_timeout: Duration,
+    processing: ProcessingConfig,
 
     retry_policy: RetryPolicy,
-
-    poll_max_delay: Duration,
 
     request_timeout: Duration,
 
@@ -292,8 +286,7 @@ impl ClientBuilder {
             request_timeout: Duration::from_secs(60),
             download_idle_timeout: Duration::from_secs(60),
             retry_policy: RetryPolicy::default(),
-            poll_max_delay: Duration::from_secs(120),
-            wait_timeout: DEFAULT_WAIT_TIMEOUT,
+            processing: ProcessingConfig::default(),
         }
     }
 
@@ -302,8 +295,8 @@ impl ClientBuilder {
         for (name, duration) in [
             ("request_timeout", self.request_timeout),
             ("download_idle_timeout", self.download_idle_timeout),
-            ("poll_max_delay", self.poll_max_delay),
-            ("wait_timeout", self.wait_timeout),
+            ("poll_max_delay", self.processing.poll_max_delay),
+            ("wait_timeout", self.processing.wait_timeout),
         ] {
             if duration.is_zero() {
                 return Err(Error::InvalidConfiguration(format!(
@@ -328,14 +321,7 @@ impl ClientBuilder {
         let profile_url = base_url.join("profiles/v1")?;
 
         let catalogue = CatalogueApi::new(catalogue_url, http.clone());
-        let processing = ProcessingApi::new(
-            processing_url,
-            http.clone(),
-            ProcessingConfig {
-                poll_max_delay: self.poll_max_delay,
-                wait_timeout: self.wait_timeout,
-            },
-        );
+        let processing = ProcessingApi::new(processing_url, http.clone(), self.processing);
         let profile = ProfileApi::new(profile_url, http);
 
         let client = Client {
@@ -365,7 +351,7 @@ impl ClientBuilder {
 
     /// Sets the maximum total time spent waiting for a job to finish.
     pub fn wait_timeout(mut self, duration: Duration) -> Self {
-        self.wait_timeout = duration;
+        self.processing.wait_timeout = duration;
         self
     }
 
@@ -377,7 +363,7 @@ impl ClientBuilder {
 
     /// Sets the maximum backoff duration when polling.
     pub fn poll_max_delay(mut self, duration: Duration) -> Self {
-        self.poll_max_delay = duration;
+        self.processing.poll_max_delay = duration;
         self
     }
 
@@ -412,8 +398,8 @@ impl std::fmt::Debug for ClientBuilder {
             .field("request_timeout", &self.request_timeout)
             .field("download_idle_timeout", &self.download_idle_timeout)
             .field("retry_policy", &self.retry_policy)
-            .field("poll_max_delay", &self.poll_max_delay)
-            .field("wait_timeout", &self.wait_timeout)
+            .field("poll_max_delay", &self.processing.poll_max_delay)
+            .field("wait_timeout", &self.processing.wait_timeout)
             .finish()
     }
 }

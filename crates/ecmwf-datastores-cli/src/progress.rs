@@ -1,4 +1,4 @@
-use std::{future::Future, path::Path, time::Duration};
+use std::{fmt::Write as _, future::Future, path::Path, time::Duration};
 
 use clap::ValueEnum;
 use colored::Colorize as _;
@@ -115,20 +115,21 @@ impl PipelineStatus {
     }
 
     fn message(self, total: usize) -> String {
-        let mut stages = vec![format!("completed: {}", self.completed)];
+        let mut message = format!("completed: {}", self.completed);
         if let Some(number) = self.submitting {
-            stages.push(format!("submitting request {number}/{total}"));
+            write!(message, ", submitting request {number}/{total}")
+                .expect("writing to a string cannot fail");
         }
-        if self.processing > 0 {
-            stages.push(format!("processing: {}", self.processing));
+        for (stage, count) in [
+            ("processing", self.processing),
+            ("ready", self.ready),
+            ("downloading", self.downloading),
+        ] {
+            if count > 0 {
+                write!(message, ", {stage}: {count}").expect("writing to a string cannot fail");
+            }
         }
-        if self.ready > 0 {
-            stages.push(format!("ready: {}", self.ready));
-        }
-        if self.downloading > 0 {
-            stages.push(format!("downloading: {}", self.downloading));
-        }
-        stages.join(", ")
+        message
     }
 }
 
@@ -220,8 +221,10 @@ impl ProgressDisplay {
     }
 
     pub fn update_pipeline(&self, status: PipelineStatus) {
-        self.overall.set_position(as_u64(status.completed));
-        self.overall.set_message(status.message(self.total));
+        if self.interactive {
+            self.overall.set_position(as_u64(status.completed));
+            self.overall.set_message(status.message(self.total));
+        }
     }
 }
 

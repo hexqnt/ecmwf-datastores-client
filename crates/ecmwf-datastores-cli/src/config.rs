@@ -6,8 +6,11 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::{NaiveDate, NaiveTime};
-use ecmwf_datastores_client::{CollectionId, Selection, planning::PlanningRequest};
-use serde::{Deserialize, Serialize};
+use ecmwf_datastores_client::{
+    CollectionId, Selection,
+    planning::{Planner, PlanningRequest},
+};
+use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
 /// Planning types shared with library consumers.
@@ -43,19 +46,19 @@ struct RawSpec {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct RawSplit {
-    #[serde(default = "default_max_items")]
     max_items: NonZeroUsize,
-    #[serde(default = "default_max_requests")]
     max_requests: NonZeroUsize,
 }
 
 impl Default for RawSplit {
     fn default() -> Self {
         Self {
-            max_items: default_max_items(),
-            max_requests: default_max_requests(),
+            max_items: NonZeroUsize::new(DEFAULT_MAX_ITEMS)
+                .expect("default item limit is non-zero"),
+            max_requests: NonZeroUsize::new(DEFAULT_MAX_REQUESTS)
+                .expect("default request limit is non-zero"),
         }
     }
 }
@@ -79,44 +82,27 @@ struct RawBoundingBox {
     lon: [f64; 2],
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct ImportedSpec<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output: Option<&'a Path>,
-
-    pub dataset: &'a CollectionId,
-
-    pub request: &'a toml::Table,
-}
-
 /// Parsed retrieval configuration with validated structural invariants.
 #[derive(Debug, Clone)]
 pub struct RetrievalSpec {
-    bbox: Option<BoundingBox>,
-
-    time: Option<TimeRange>,
-
     output: Option<PathBuf>,
 
-    dataset: CollectionId,
-
-    request: Selection,
+    request: PlanningRequest,
 
     execution: ExecutionConfig,
 
-    max_items: NonZeroUsize,
-    max_requests: NonZeroUsize,
+    planner: Planner,
 }
 
 impl RetrievalSpec {
     /// Returns the structured bounding box, when specified.
     pub const fn bbox(&self) -> Option<BoundingBox> {
-        self.bbox
+        self.request.area()
     }
 
     /// Returns the structured time range, when specified.
     pub fn time(&self) -> Option<&TimeRange> {
-        self.time.as_ref()
+        self.request.time()
     }
 
     /// Parses a retrieval configuration from TOML text.
@@ -132,17 +118,17 @@ impl RetrievalSpec {
 
     /// Returns the dataset-specific planning profile.
     pub fn profile(&self) -> DatasetProfile {
-        DatasetProfile::for_collection(&self.dataset)
+        self.request.profile()
     }
 
     /// Returns the target CDS collection.
     pub fn dataset(&self) -> &CollectionId {
-        &self.dataset
+        self.request.dataset()
     }
 
     /// Returns the dataset-specific request parameters.
     pub const fn request(&self) -> &Selection {
-        &self.request
+        self.request.request()
     }
 
     /// Reads and parses a retrieval configuration from a TOML file.
@@ -160,23 +146,24 @@ impl RetrievalSpec {
 
     /// Returns the maximum estimated number of items in one request.
     pub const fn max_items(&self) -> NonZeroUsize {
-        self.max_items
+        self.planner.max_items()
     }
     /// Returns the maximum number of requests in one plan.
     pub const fn max_requests(&self) -> NonZeroUsize {
-        self.max_requests
+        self.planner.max_requests()
     }
 
     /// Converts CLI configuration into the path-independent library request.
     pub fn planning_request(&self) -> PlanningRequest {
-        let mut request = PlanningRequest::new(self.dataset.clone(), self.request.clone());
-        if let Some(time) = self.time.clone() {
-            request = request.with_time_range(time);
-        }
-        if let Some(area) = self.bbox {
-            request = request.with_area(area);
-        }
-        request
+        self.request.clone()
+    }
+
+    pub(crate) const fn as_planning_request(&self) -> &PlanningRequest {
+        &self.request
+    }
+
+    pub(crate) const fn planner(&self) -> Planner {
+        self.planner
     }
 }
 
@@ -229,16 +216,23 @@ impl TryFrom<RawSpec> for RetrievalSpec {
             bail!("time.times is not supported for daily ERA5 datasets");
         }
         let request = table_to_json(raw.request)?;
-        reject_empty_arrays(&request, "request")?;
+        if let Some(path) = empty_array_path(&request) {
+            bail!("request{path} must not be an empty array");
+        }
         let request = Selection::try_from(request)?;
+        let mut request = PlanningRequest::new(dataset, request);
+        if let Some(time) = time {
+            request = request.with_time_range(time);
+        }
+        if let Some(area) = bbox {
+            request = request.with_area(area);
+        }
         Ok(Self {
-            dataset,
             output: raw.output,
-            bbox,
-            time,
             request,
-            max_items: raw.split.max_items,
-            max_requests: raw.split.max_requests,
+            planner: Planner::new()
+                .with_max_items(raw.split.max_items)
+                .with_max_requests(raw.split.max_requests),
             execution: raw.execution,
         })
     }
@@ -246,11 +240,9 @@ impl TryFrom<RawSpec> for RetrievalSpec {
 
 /// Bounded-concurrency settings for the retrieval pipeline.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ExecutionConfig {
-    #[serde(default = "default_max_active_jobs")]
     max_active_jobs: NonZeroUsize,
-    #[serde(default = "default_max_concurrent_downloads")]
     max_concurrent_downloads: NonZeroUsize,
 }
 
@@ -268,8 +260,10 @@ impl ExecutionConfig {
 impl Default for ExecutionConfig {
     fn default() -> Self {
         Self {
-            max_active_jobs: default_max_active_jobs(),
-            max_concurrent_downloads: default_max_concurrent_downloads(),
+            max_active_jobs: NonZeroUsize::new(DEFAULT_MAX_ACTIVE_JOBS)
+                .expect("default active job limit is non-zero"),
+            max_concurrent_downloads: NonZeroUsize::new(DEFAULT_MAX_CONCURRENT_DOWNLOADS)
+                .expect("default concurrent download limit is non-zero"),
         }
     }
 }
@@ -309,39 +303,17 @@ fn table_to_json(table: toml::Table) -> Result<Value> {
     Ok(Value::Object(values))
 }
 
-fn reject_empty_arrays(value: &Value, path: &str) -> Result<()> {
+fn empty_array_path(value: &Value) -> Option<String> {
     match value {
-        Value::Array(values) if values.is_empty() => bail!("{path} must not be an empty array"),
-        Value::Array(values) => {
-            for (index, value) in values.iter().enumerate() {
-                reject_empty_arrays(value, &format!("{path}[{index}]"))?;
-            }
-        }
-        Value::Object(values) => {
-            for (key, value) in values {
-                reject_empty_arrays(value, &format!("{path}.{key}"))?;
-            }
-        }
-        _ => {}
+        Value::Array(values) if values.is_empty() => Some(String::new()),
+        Value::Array(values) => values.iter().enumerate().find_map(|(index, value)| {
+            empty_array_path(value).map(|path| format!("[{index}]{path}"))
+        }),
+        Value::Object(values) => values
+            .iter()
+            .find_map(|(key, value)| empty_array_path(value).map(|path| format!(".{key}{path}"))),
+        _ => None,
     }
-    Ok(())
-}
-
-fn default_max_items() -> NonZeroUsize {
-    NonZeroUsize::new(DEFAULT_MAX_ITEMS).expect("default item limit is non-zero")
-}
-
-fn default_max_requests() -> NonZeroUsize {
-    NonZeroUsize::new(DEFAULT_MAX_REQUESTS).expect("default request limit is non-zero")
-}
-
-fn default_max_active_jobs() -> NonZeroUsize {
-    NonZeroUsize::new(DEFAULT_MAX_ACTIVE_JOBS).expect("default active job limit is non-zero")
-}
-
-fn default_max_concurrent_downloads() -> NonZeroUsize {
-    NonZeroUsize::new(DEFAULT_MAX_CONCURRENT_DOWNLOADS)
-        .expect("default concurrent download limit is non-zero")
 }
 
 #[cfg(test)]
@@ -441,63 +413,91 @@ times = ["00:00"]
 
     #[test]
     fn rejects_empty_request_axes() {
-        let error = RetrievalSpec::parse(
-            r#"
-dataset = "reanalysis-era5-land"
-[request]
-variable = []
-"#,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("request.variable"));
+        for (request, path) in [
+            ("variable = []", "request.variable"),
+            ("coordinates = [[1, 2], []]", "request.coordinates[1]"),
+            ("custom = { nested = [] }", "request.custom.nested"),
+        ] {
+            let source = format!("dataset = 'reanalysis-era5-land'\n[request]\n{request}\n");
+            let error = RetrievalSpec::parse(&source).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("{path} must not be an empty array")
+            );
+        }
     }
 
     #[test]
     fn uses_default_execution_limits_and_accepts_overrides() {
-        let defaults = RetrievalSpec::parse("dataset = 'future-dataset'").unwrap();
-        assert_eq!(
-            defaults.execution().max_active_jobs().get(),
-            DEFAULT_MAX_ACTIVE_JOBS
-        );
-        assert_eq!(
-            defaults.execution().max_concurrent_downloads().get(),
-            DEFAULT_MAX_CONCURRENT_DOWNLOADS
-        );
-
-        let configured = RetrievalSpec::parse(
-            r#"
-dataset = "future-dataset"
-[execution]
-max_active_jobs = 4
-max_concurrent_downloads = 3
-"#,
-        )
-        .unwrap();
-        assert_eq!(configured.execution().max_active_jobs().get(), 4);
-        assert_eq!(configured.execution().max_concurrent_downloads().get(), 3);
-
-        let partial = RetrievalSpec::parse(
-            r#"
-dataset = "future-dataset"
-[execution]
-max_active_jobs = 4
-"#,
-        )
-        .unwrap();
-        assert_eq!(partial.execution().max_active_jobs().get(), 4);
-        assert_eq!(
-            partial.execution().max_concurrent_downloads().get(),
-            DEFAULT_MAX_CONCURRENT_DOWNLOADS
-        );
+        for (execution, expected) in [
+            (
+                "",
+                [DEFAULT_MAX_ACTIVE_JOBS, DEFAULT_MAX_CONCURRENT_DOWNLOADS],
+            ),
+            (
+                "[execution]",
+                [DEFAULT_MAX_ACTIVE_JOBS, DEFAULT_MAX_CONCURRENT_DOWNLOADS],
+            ),
+            (
+                "[execution]\nmax_active_jobs = 4",
+                [4, DEFAULT_MAX_CONCURRENT_DOWNLOADS],
+            ),
+            (
+                "[execution]\nmax_concurrent_downloads = 3",
+                [DEFAULT_MAX_ACTIVE_JOBS, 3],
+            ),
+            (
+                "[execution]\nmax_active_jobs = 4\nmax_concurrent_downloads = 3",
+                [4, 3],
+            ),
+        ] {
+            let source = format!("dataset = 'future-dataset'\n{execution}\n");
+            let spec = RetrievalSpec::parse(&source).unwrap();
+            assert_eq!(
+                [
+                    spec.execution().max_active_jobs().get(),
+                    spec.execution().max_concurrent_downloads().get(),
+                ],
+                expected
+            );
+        }
     }
 
     #[test]
-    fn rejects_zero_execution_limits() {
-        for field in ["max_active_jobs", "max_concurrent_downloads"] {
-            let source = format!("dataset = 'future-dataset'\n[execution]\n{field} = 0\n");
+    fn uses_default_split_limits_and_accepts_overrides() {
+        for (split, expected) in [
+            ("", [DEFAULT_MAX_ITEMS, DEFAULT_MAX_REQUESTS]),
+            ("[split]", [DEFAULT_MAX_ITEMS, DEFAULT_MAX_REQUESTS]),
+            ("[split]\nmax_items = 7", [7, DEFAULT_MAX_REQUESTS]),
+            ("[split]\nmax_requests = 3", [DEFAULT_MAX_ITEMS, 3]),
+            ("[split]\nmax_items = 7\nmax_requests = 3", [7, 3]),
+        ] {
+            let source = format!("dataset = 'future-dataset'\n{split}\n");
+            let spec = RetrievalSpec::parse(&source).unwrap();
+            assert_eq!(
+                [spec.max_items().get(), spec.max_requests().get()],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_zero_and_unknown_limits() {
+        for (section, fields) in [
+            ("execution", ["max_active_jobs", "max_concurrent_downloads"]),
+            ("split", ["max_items", "max_requests"]),
+        ] {
+            for field in fields {
+                let source = format!("dataset = 'future-dataset'\n[{section}]\n{field} = 0\n");
+                assert!(
+                    RetrievalSpec::parse(&source).is_err(),
+                    "accepted {field} = 0"
+                );
+            }
+            let source = format!("dataset = 'future-dataset'\n[{section}]\nunknown_limit = 1\n");
             assert!(
                 RetrievalSpec::parse(&source).is_err(),
-                "accepted {field} = 0"
+                "accepted unknown {section} field"
             );
         }
     }

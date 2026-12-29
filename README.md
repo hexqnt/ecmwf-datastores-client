@@ -103,5 +103,4 @@ For TOML jobs, progress reporting, multipart assembly, and importing CDS-generat
 
 ## Development
 
-See [performance measurements](perf/README.md) for the benchmark catalogue,
-baseline comparisons, flamegraphs, and Linux `perf` commands.
+See [performance measurements](perf/README.md) for the benchmark catalogue, baseline comparisons, flamegraphs, and Linux `perf` commands.

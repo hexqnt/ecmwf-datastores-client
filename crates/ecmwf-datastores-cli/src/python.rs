@@ -1,10 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ecmwf_datastores_client::CollectionId;
+use serde::Serialize;
 use serde_json::{Map, Number, Value};
 
-use crate::config::ImportedSpec;
+#[derive(Serialize)]
+struct ImportedSpec<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<&'a Path>,
+    dataset: &'a CollectionId,
+    request: &'a toml::Table,
+}
 
 struct LiteralParser<'a> {
     depth: usize,
@@ -236,7 +243,7 @@ fn json_to_toml(value: Value) -> Result<toml::Value> {
     Ok(match value {
         Value::Null => bail!("Python None cannot be represented in a TOML request"),
         Value::Bool(value) => toml::Value::Boolean(value),
-        Value::Number(value) => number_to_toml(&value)?,
+        Value::Number(value) => number_to_toml(&value),
         Value::String(value) => toml::Value::String(value),
         Value::Array(values) => toml::Value::Array(
             values
@@ -254,19 +261,17 @@ fn json_map_to_toml(map: Map<String, Value>) -> Result<toml::Table> {
         .collect()
 }
 
-fn number_to_toml(number: &Number) -> Result<toml::Value> {
-    if let Some(value) = number.as_i64() {
-        return Ok(toml::Value::Integer(value));
-    }
-    if let Some(value) = number.as_u64() {
-        return i64::try_from(value)
-            .map(toml::Value::Integer)
-            .context("integer is too large for TOML");
-    }
-    number
-        .as_f64()
-        .map(toml::Value::Float)
-        .context("invalid floating-point number")
+fn number_to_toml(number: &Number) -> toml::Value {
+    number.as_i64().map_or_else(
+        || {
+            toml::Value::Float(
+                number
+                    .as_f64()
+                    .expect("the literal parser only constructs i64 integers or finite floats"),
+            )
+        },
+        toml::Value::Integer,
+    )
 }
 
 /// Converts the constrained Python literal format emitted by “Show API request
@@ -432,6 +437,23 @@ request = {"variable": ["2m_temperature"]}
         )
         .unwrap_err();
         assert!(error.to_string().contains("outside the i64 range"));
+    }
+
+    #[test]
+    fn preserves_integer_boundaries_and_float_literals() {
+        let output = import_api_code(
+            "dataset = 'future-dataset'\nrequest = {'min': -9223372036854775808, 'max': 9223372036854775807, 'float': 1.25e2, 'zero': -0.0}\n",
+        )
+        .unwrap();
+        let document: toml::Table = toml::from_str(&output).unwrap();
+        let request = document["request"].as_table().unwrap();
+        assert_eq!(request["min"].as_integer(), Some(i64::MIN));
+        assert_eq!(request["max"].as_integer(), Some(i64::MAX));
+        approx::assert_abs_diff_eq!(request["float"].as_float().unwrap(), 125.0);
+        assert_eq!(
+            request["zero"].as_float().unwrap().to_bits(),
+            (-0.0_f64).to_bits()
+        );
     }
 
     #[test]

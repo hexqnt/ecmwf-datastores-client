@@ -1,151 +1,35 @@
 use std::{
-    collections::HashSet,
     num::NonZeroUsize,
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
-use log::{Level, trace, warn};
+use log::{trace, warn};
 use reqwest::{
     Client as ReqwestClient, Method, RequestBuilder, Response, StatusCode,
     header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER},
     redirect::Policy,
 };
 use rustls_platform_verifier::ConfigVerifierExt;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
 use crate::{
     config::ApiKey,
     error::{Error, Result},
-    utils,
 };
 
+pub use pagination::{PageLink, PagePayload, Paged, resolve_link};
+
+mod messages;
+mod pagination;
+
 const USER_AGENT_VALUE: &str = concat!("ecmwf-datastores-client/", env!("CARGO_PKG_VERSION"));
-const MAX_AUTO_PAGES: usize = 10_000;
 // API and asset traffic need separate redirect and timeout policies. Reuse the
 // expensive platform-verifier initialization while retaining two HTTP clients.
 static TLS_CONFIG: OnceLock<std::result::Result<rustls::ClientConfig, String>> = OnceLock::new();
-
-#[derive(Debug, Clone)]
-pub struct Paged<T> {
-    url: Url,
-
-    http: HttpClient,
-
-    items: Vec<T>,
-
-    links: Vec<PageLink>,
-}
-
-impl<T: Send + Sync> Paged<T> {
-    pub(crate) fn new(items: Vec<T>, links: Vec<PageLink>, url: Url, http: HttpClient) -> Self {
-        Self {
-            url,
-            http,
-            items,
-            links,
-        }
-    }
-
-    pub(crate) fn http(&self) -> &HttpClient {
-        &self.http
-    }
-
-    pub(crate) fn items(&self) -> &[T] {
-        &self.items
-    }
-
-    pub(crate) fn into_items(self) -> Vec<T> {
-        self.items
-    }
-
-    pub(crate) fn link_href_optional(&self, rel: &str) -> Result<Option<Url>> {
-        let mut matches = self
-            .links
-            .iter()
-            .filter(|link| link.rel.as_deref() == Some(rel));
-        let Some(first) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            return Err(Error::link(rel.to_string()));
-        }
-        let href = first
-            .href
-            .as_deref()
-            .ok_or_else(|| Error::link(rel.to_string()))?;
-        Ok(Some(self.url.join(href).or_else(|_| Url::parse(href))?))
-    }
-
-    pub(crate) async fn fetch<P: DeserializeOwned + Send>(
-        &self,
-        rel: &str,
-    ) -> Result<Option<TypedResponse<P>>> {
-        let Some(url) = self.link_href_optional(rel)? else {
-            return Ok(None);
-        };
-        let template = RequestTemplate::new(Method::GET, url);
-        self.http.execute_typed_response(&template).await.map(Some)
-    }
-
-    pub(crate) async fn follow<P>(&self, rel: &str) -> Result<Option<Self>>
-    where
-        P: PagePayload<T> + Send,
-    {
-        let Some(response) = self.fetch::<P>(rel).await? else {
-            return Ok(None);
-        };
-        let (items, links) = response.body.into_page();
-        Ok(Some(Self::new(
-            items,
-            links,
-            response.url,
-            self.http.clone(),
-        )))
-    }
-
-    pub(crate) async fn collect_all<P>(self) -> Result<Vec<T>>
-    where
-        P: PagePayload<T> + Send,
-    {
-        let mut page = self;
-        let mut items = std::mem::take(&mut page.items);
-        let mut visited = HashSet::new();
-        loop {
-            visited.insert(page.url.clone());
-            items.append(&mut page.items);
-            let Some(next_url) = page.link_href_optional("next")? else {
-                return Ok(items);
-            };
-            if visited.contains(&next_url) {
-                return Err(Error::InvalidResponse(
-                    "pagination link cycle detected".into(),
-                ));
-            }
-            if visited.len() >= MAX_AUTO_PAGES {
-                return Err(Error::InvalidResponse(format!(
-                    "pagination exceeded {MAX_AUTO_PAGES} pages"
-                )));
-            }
-            let response = page
-                .http
-                .execute_typed_response::<P>(&RequestTemplate::new(Method::GET, next_url))
-                .await?;
-            let (next_items, links) = response.body.into_page();
-            page = Self::new(next_items, links, response.url, page.http);
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PageLink {
-    rel: Option<String>,
-
-    href: Option<String>,
-}
 
 #[derive(Clone)]
 pub struct HttpClient {
@@ -233,9 +117,6 @@ impl HttpClient {
             && let Some(key) = &self.api_key
         {
             builder = builder.header("PRIVATE-TOKEN", key.as_header_value());
-        }
-        if !template.query.is_empty() {
-            builder = builder.query(&template.query);
         }
         if let Some(body) = &template.json_body {
             builder = builder
@@ -490,22 +371,6 @@ impl std::fmt::Debug for HttpClient {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ApiMessage {
-    level: Level,
-
-    content: String,
-}
-
-impl ApiMessage {
-    fn new(level: Level, content: impl Into<String>) -> Self {
-        Self {
-            level,
-            content: content.into(),
-        }
-    }
-}
-
 /// Retry configuration for HTTP requests.
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
@@ -614,30 +479,25 @@ impl JsonResponse {
     }
 
     pub(crate) fn log_messages(&self) {
-        for message in extract_messages(&self.body) {
-            log::log!(message.level, "{}", message.content);
-        }
+        messages::log_messages(&self.body);
     }
 
     pub(crate) fn link_href_optional(&self, rel: &str) -> Result<Option<Url>> {
-        let Some(links) = self.body.get("links").and_then(Value::as_array) else {
-            return Ok(None);
-        };
-        let mut matches = links
-            .iter()
-            .filter(|link| link.get("rel").and_then(Value::as_str) == Some(rel));
-        let Some(first) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            return Err(Error::link(rel.to_string()));
-        }
-        let href = first
-            .get("href")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::link(rel.to_string()))?;
-        let resolved = self.url.join(href).or_else(|_| Url::parse(href))?;
-        Ok(Some(resolved))
+        resolve_link(
+            &self.url,
+            rel,
+            self.body
+                .get("links")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|link| {
+                    (
+                        link.get("rel").and_then(Value::as_str),
+                        link.get("href").and_then(Value::as_str),
+                    )
+                }),
+        )
     }
 }
 
@@ -650,8 +510,6 @@ pub struct TypedResponse<T> {
 #[derive(Clone)]
 pub struct RequestTemplate {
     url: Url,
-
-    query: Vec<(String, String)>,
 
     method: Method,
 
@@ -669,7 +527,6 @@ impl RequestTemplate {
         Self {
             method,
             url,
-            query: Vec::new(),
             json_body: None,
             headers: HeaderMap::new(),
             log_messages: true,
@@ -690,12 +547,8 @@ impl RequestTemplate {
         self.headers.insert(name, value);
         self
     }
-    pub(crate) fn with_query_pair(
-        mut self,
-        key: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
-        self.query.push((key.into(), value.into()));
+    pub(crate) fn with_query_pair(mut self, key: &str, value: impl AsRef<str>) -> Self {
+        self.url.query_pairs_mut().append_pair(key, value.as_ref());
         self
     }
     pub(crate) fn with_log_messages(mut self, enabled: bool) -> Self {
@@ -710,18 +563,13 @@ impl std::fmt::Debug for RequestTemplate {
             .debug_struct("RequestTemplate")
             .field("method", &self.method)
             .field("path", &self.url.path())
-            .field("query_count", &self.query.len())
+            .field("query_count", &self.url.query_pairs().count())
             .field("has_json_body", &self.json_body.is_some())
             .field("header_count", &self.headers.len())
             .field("log_messages", &self.log_messages)
             .field("authenticated", &self.authenticated)
             .finish()
     }
-}
-
-#[derive(Deserialize)]
-struct DatasetMessageFields {
-    messages: Option<Value>,
 }
 
 pub struct DownloadAttemptBudget {
@@ -754,38 +602,6 @@ impl DownloadAttemptBudget {
         self.attempted += 1;
         self.attempted
     }
-}
-
-#[derive(Deserialize)]
-struct ResponseMessageFields {
-    message: Option<Value>,
-
-    messages: Option<Value>,
-
-    metadata: Option<MetadataMessageFields>,
-}
-
-impl ResponseMessageFields {
-    fn messages(&self) -> Vec<ApiMessage> {
-        extract_message_values(
-            self.message.as_ref(),
-            self.messages.as_ref(),
-            self.metadata
-                .as_ref()
-                .and_then(|metadata| metadata.dataset_metadata.as_ref())
-                .and_then(|metadata| metadata.messages.as_ref()),
-        )
-    }
-}
-
-#[derive(Deserialize)]
-struct MetadataMessageFields {
-    #[serde(rename = "datasetMetadata")]
-    dataset_metadata: Option<DatasetMessageFields>,
-}
-
-pub trait PagePayload<T>: DeserializeOwned {
-    fn into_page(self) -> (Vec<T>, Vec<PageLink>);
 }
 
 fn log_url(url: &Url) -> &str {
@@ -831,26 +647,6 @@ fn api_error(status: StatusCode, body: Value) -> Error {
     }
 }
 
-fn api_messages_enabled() -> bool {
-    [
-        Level::Error,
-        Level::Warn,
-        Level::Info,
-        Level::Debug,
-        Level::Trace,
-    ]
-    .into_iter()
-    .any(|level| log::log_enabled!(level))
-}
-
-fn extract_messages(value: &Value) -> Vec<ApiMessage> {
-    extract_message_values(
-        value.get("message"),
-        value.get("messages"),
-        value.pointer("/metadata/datasetMetadata/messages"),
-    )
-}
-
 fn extract_error_message(value: &Value) -> Option<String> {
     let keys = ["title", "detail", "message", "error"];
     for key in keys {
@@ -863,42 +659,14 @@ fn extract_error_message(value: &Value) -> Option<String> {
     None
 }
 
-fn extract_message_values(
-    message: Option<&Value>,
-    structured_messages: Option<&Value>,
-    dataset_messages: Option<&Value>,
-) -> Vec<ApiMessage> {
-    let mut messages = Vec::new();
-
-    if let Some(text) = message.and_then(Value::as_str) {
-        let (level, content) = utils::split_prefixed_level(text);
-        messages.push(ApiMessage::new(level, content.to_string()));
-    }
-
-    if let Some(array) = structured_messages.and_then(Value::as_array) {
-        messages.extend(array.iter().filter_map(parse_structured_message));
-    }
-
-    if let Some(array) = dataset_messages.and_then(Value::as_array) {
-        messages.extend(array.iter().filter_map(parse_structured_message));
-    }
-
-    messages
-}
-
 fn parse_typed_body<T: DeserializeOwned>(
     status: StatusCode,
     body: &[u8],
     log_messages: bool,
 ) -> Result<T> {
     let body = successful_json_body(status, body)?;
-    if log_messages
-        && api_messages_enabled()
-        && let Ok(fields) = serde_json::from_slice::<ResponseMessageFields>(body)
-    {
-        for message in fields.messages() {
-            log::log!(message.level, "{}", message.content);
-        }
+    if log_messages {
+        messages::log_typed_messages(body);
     }
     Ok(serde_json::from_slice(body)?)
 }
@@ -948,19 +716,6 @@ fn parse_typed_response<T: DeserializeOwned>(
     log_messages: bool,
 ) -> Result<T> {
     parse_typed_body(status, body, log_messages)
-}
-
-fn parse_structured_message(value: &Value) -> Option<ApiMessage> {
-    let content = value.get("content")?.as_str()?;
-    let severity = value
-        .get("severity")
-        .and_then(Value::as_str)
-        .unwrap_or("info");
-    let level = utils::level_from_severity(severity);
-    value.get("date").and_then(Value::as_str).map_or_else(
-        || Some(ApiMessage::new(level, content)),
-        |date| Some(ApiMessage::new(level, format!("[{date}] {content}"))),
-    )
 }
 
 fn parse_typed_response_with_url<T: DeserializeOwned>(
@@ -1071,6 +826,20 @@ mod tests {
     }
 
     #[test]
+    fn query_pairs_preserve_existing_query_and_encode_values_once() {
+        let url = Url::parse("https://example.test/data?existing=a%2Fb").unwrap();
+        let template = RequestTemplate::new(Method::GET, url.clone())
+            .with_query_pair("kw", "a b/c&d")
+            .with_query_pair("kw", "x+y");
+        let expected = ReqwestClient::new()
+            .get(url)
+            .query(&[("kw", "a b/c&d"), ("kw", "x+y")])
+            .build()
+            .unwrap();
+        assert_eq!(&template.url, expected.url());
+    }
+
+    #[test]
     fn extracts_error_from_sanitized_live_fixture() {
         let fixture: Value =
             serde_json::from_str(include_str!("../tests/fixtures/cds-contract.json")).unwrap();
@@ -1078,21 +847,6 @@ mod tests {
             extract_error_message(&fixture["error"]).as_deref(),
             Some("Resource fixture-does-not-exist not found")
         );
-    }
-
-    #[test]
-    fn typed_message_projection_preserves_api_messages() {
-        let body = br#"{
-            "message": "[warning] root",
-            "messages": [{"severity": "error", "content": "structured"}],
-            "metadata": {"datasetMetadata": {"messages": [
-                {"severity": "info", "content": "nested", "date": "today"}
-            ]}},
-            "largeUnrelatedField": [1, 2, 3]
-        }"#;
-        let raw: Value = serde_json::from_slice(body).unwrap();
-        let fields: ResponseMessageFields = serde_json::from_slice(body).unwrap();
-        assert_eq!(fields.messages(), extract_messages(&raw));
     }
 
     #[test]

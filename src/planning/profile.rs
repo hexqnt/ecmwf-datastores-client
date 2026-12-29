@@ -23,33 +23,34 @@ pub enum DatasetProfile {
     Era5LandHourly,
 }
 
+// Generate direct string matches to avoid scanning axis lists while estimating each part.
+macro_rules! profile_axes {
+    ($($($profile:ident)|+ => [$($axis:literal),* $(,)?]),+ $(,)?) => {
+        pub(super) const fn cost_split_axes(self) -> &'static [&'static str] {
+            match self {
+                $($(Self::$profile)|+ => &[$($axis),*],)+
+            }
+        }
+
+        #[inline]
+        pub(super) fn known_axis(self, key: &str) -> Option<&'static str> {
+            match self {
+                $($(Self::$profile)|+ => match key {
+                    $($axis => Some($axis),)*
+                    _ => None,
+                },)+
+            }
+        }
+    };
+}
+
 impl DatasetProfile {
-    pub(super) const fn planning(self) -> PlanningProfile {
-        match self {
-            Self::Era5Hourly => PlanningProfile {
-                temporal_encoding: TemporalEncoding::HourlyCalendar,
-                provider_grouping: ProviderGrouping::MultipleYears,
-            },
-            Self::Era5LandHourly => PlanningProfile {
-                temporal_encoding: TemporalEncoding::HourlyCalendar,
-                provider_grouping: ProviderGrouping::Month,
-            },
-            Self::Era5Daily => PlanningProfile {
-                temporal_encoding: TemporalEncoding::DailyCalendar,
-                provider_grouping: ProviderGrouping::Year,
-            },
-            Self::Era5Monthly => PlanningProfile {
-                temporal_encoding: TemporalEncoding::MonthlyCalendar,
-                provider_grouping: ProviderGrouping::MultipleYears,
-            },
-            Self::Era5Complete => PlanningProfile {
-                temporal_encoding: TemporalEncoding::Mars,
-                provider_grouping: ProviderGrouping::Month,
-            },
-            Self::Other => PlanningProfile {
-                temporal_encoding: TemporalEncoding::Raw,
-                provider_grouping: ProviderGrouping::Raw,
-            },
+    #[inline]
+    pub(super) fn calendar_axis(self, key: &str) -> Option<&'static str> {
+        if matches!(self, Self::Era5Complete | Self::Other) {
+            None
+        } else {
+            self.known_axis(key)
         }
     }
 
@@ -67,78 +68,36 @@ impl DatasetProfile {
         }
     }
 
-    pub(super) const fn cost_split_axes(self) -> &'static [&'static str] {
-        match self {
-            Self::Era5Hourly | Self::Era5LandHourly => &[
-                "year",
-                "month",
-                "day",
-                "time",
-                "pressure_level",
-                "variable",
-                "product_type",
-            ],
-            Self::Era5Daily => &[
-                "year",
-                "month",
-                "day",
-                "variable",
-                "product_type",
-                "daily_statistic",
-                "frequency",
-            ],
-            Self::Era5Monthly => &[
-                "year",
-                "month",
-                "time",
-                "pressure_level",
-                "variable",
-                "product_type",
-            ],
-            Self::Era5Complete => &[
-                "date", "time", "levelist", "param", "number", "step", "type", "stream",
-            ],
-            Self::Other => &[],
-        }
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TemporalEncoding {
-    Raw,
-
-    Mars,
-
-    DailyCalendar,
-
-    HourlyCalendar,
-
-    MonthlyCalendar,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProviderGrouping {
-    Raw,
-
-    Year,
-
-    Month,
-
-    MultipleYears,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PlanningProfile {
-    temporal_encoding: TemporalEncoding,
-
-    provider_grouping: ProviderGrouping,
-}
-
-impl PlanningProfile {
-    pub(super) const fn temporal_encoding(self) -> TemporalEncoding {
-        self.temporal_encoding
-    }
-
-    pub(super) const fn provider_grouping(self) -> ProviderGrouping {
-        self.provider_grouping
+    profile_axes! {
+        Era5Hourly | Era5LandHourly => [
+            "year",
+            "month",
+            "day",
+            "time",
+            "pressure_level",
+            "variable",
+            "product_type",
+        ],
+        Era5Daily => [
+            "year",
+            "month",
+            "day",
+            "variable",
+            "product_type",
+            "daily_statistic",
+            "frequency",
+        ],
+        Era5Monthly => [
+            "year",
+            "month",
+            "time",
+            "pressure_level",
+            "variable",
+            "product_type",
+        ],
+        Era5Complete => [
+            "date", "time", "levelist", "param", "number", "step", "type", "stream",
+        ],
+        Other => [],
     }
 }

@@ -1,10 +1,10 @@
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
 use crate::{
-    catalogue::Licence,
+    catalogue::{Licence, LicencePayload},
     error::Result,
     http::{HttpClient, RequestTemplate},
     id::{CollectionId, LicenceId},
@@ -51,7 +51,7 @@ impl ProfileApi {
     pub async fn accepted_licences(&self, scope: Option<&str>) -> Result<Vec<Licence>> {
         let mut template = RequestTemplate::new(Method::GET, self.endpoint("account/licences")?);
         if let Some(scope) = scope {
-            template = template.with_query_pair("scope", scope.to_string());
+            template = template.with_query_pair("scope", scope);
         }
         let payload: LicencePayload = self.http.execute_typed(&template).await?;
         Ok(payload.licences)
@@ -71,12 +71,6 @@ impl ProfileApi {
         let template = RequestTemplate::new(Method::POST, url);
         self.http.execute_typed(&template).await
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct LicencePayload {
-    #[serde(default)]
-    licences: Vec<Licence>,
 }
 
 #[derive(Serialize)]

@@ -62,6 +62,45 @@ impl Drop for DownloadServer {
     }
 }
 
+fn benchmark_download(criterion: &mut Criterion) {
+    let runtime = tokio::runtime::Runtime::new().expect("benchmark runtime builds");
+    let mut group = criterion.benchmark_group("download/loopback_to_file");
+    group.sample_size(20);
+
+    for (name, size, chunk_size) in [
+        ("1_mib_64_kib_chunks", 1024 * 1024, 64 * 1024),
+        ("32_mib_64_kib_chunks", 32 * 1024 * 1024, 64 * 1024),
+        ("32_mib_1_mib_chunks", 32 * 1024 * 1024, 1024 * 1024),
+    ] {
+        let server = runtime.block_on(DownloadServer::start(size, chunk_size));
+        group.throughput(Throughput::Bytes(
+            u64::try_from(size).expect("benchmark size fits in u64"),
+        ));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(name),
+            &server,
+            |bencher, server| {
+                bencher.iter_batched(
+                    || {
+                        let directory =
+                            tempfile::tempdir().expect("benchmark directory can be created");
+                        let target = directory.path().join("asset.bin");
+                        (directory, target)
+                    },
+                    |(_directory, target)| {
+                        let saved = runtime
+                            .block_on(server.results.download_to(&target, ExistingTarget::Error))
+                            .expect("benchmark download succeeds");
+                        black_box(saved);
+                    },
+                    BatchSize::PerIteration,
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
 async fn serve_connection(mut stream: TcpStream, body: &[u8], server_chunk_size: usize) {
     let mut request = Vec::with_capacity(1_024);
     let mut buffer = [0_u8; 1_024];
@@ -118,45 +157,6 @@ async fn write_headers(stream: &mut TcpStream, content_type: &str, content_lengt
         .write_all(headers.as_bytes())
         .await
         .expect("benchmark headers can be written");
-}
-
-fn benchmark_download(criterion: &mut Criterion) {
-    let runtime = tokio::runtime::Runtime::new().expect("benchmark runtime builds");
-    let mut group = criterion.benchmark_group("download/loopback_to_file");
-    group.sample_size(20);
-
-    for (name, size, chunk_size) in [
-        ("1_mib_64_kib_chunks", 1024 * 1024, 64 * 1024),
-        ("32_mib_64_kib_chunks", 32 * 1024 * 1024, 64 * 1024),
-        ("32_mib_1_mib_chunks", 32 * 1024 * 1024, 1024 * 1024),
-    ] {
-        let server = runtime.block_on(DownloadServer::start(size, chunk_size));
-        group.throughput(Throughput::Bytes(
-            u64::try_from(size).expect("benchmark size fits in u64"),
-        ));
-        group.bench_with_input(
-            BenchmarkId::from_parameter(name),
-            &server,
-            |bencher, server| {
-                bencher.iter_batched(
-                    || {
-                        let directory =
-                            tempfile::tempdir().expect("benchmark directory can be created");
-                        let target = directory.path().join("asset.bin");
-                        (directory, target)
-                    },
-                    |(_directory, target)| {
-                        let saved = runtime
-                            .block_on(server.results.download_to(&target, ExistingTarget::Error))
-                            .expect("benchmark download succeeds");
-                        black_box(saved);
-                    },
-                    BatchSize::PerIteration,
-                );
-            },
-        );
-    }
-    group.finish();
 }
 
 criterion_group!(benches, benchmark_download);
