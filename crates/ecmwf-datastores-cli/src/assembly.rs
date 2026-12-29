@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use ecmwf_datastores_client::Selection;
 use tempfile::Builder;
 
+use crate::config::{CompressionLevel, Encoding};
+
 #[cfg(feature = "netcdf-assembly")]
 use self::netcdf::merge_netcdf;
 
@@ -22,7 +24,7 @@ enum Format {
 }
 
 #[cfg(not(feature = "netcdf-assembly"))]
-fn merge_netcdf(_parts: &[PathBuf], _output: &Path) -> Result<()> {
+fn merge_netcdf(_parts: &[PathBuf], _output: &Path, _encoding: &Encoding) -> Result<()> {
     bail!(
         "NetCDF assembly is disabled; rebuild ecmwf-datastores-cli with the `netcdf-assembly` feature"
     )
@@ -71,8 +73,21 @@ fn concatenate_grib(parts: &[PathBuf], output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn assemble_blocking(parts: &[PathBuf], target: &Path, overwrite: bool) -> Result<PathBuf> {
+fn assemble_blocking(
+    parts: &[PathBuf],
+    target: &Path,
+    overwrite: bool,
+    encoding: &Encoding,
+) -> Result<()> {
+    ensure!(
+        !parts.iter().any(|part| part == target),
+        "assembly target must differ from its inputs"
+    );
     let format = detect_format(parts)?;
+    ensure!(
+        !encoding.enabled() || format == Format::Netcdf,
+        "local encoding requires NetCDF input"
+    );
     let parent = target
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -87,7 +102,7 @@ fn assemble_blocking(parts: &[PathBuf], target: &Path, overwrite: bool) -> Resul
 
     match format {
         Format::Grib => concatenate_grib(parts, &temporary)?,
-        Format::Netcdf => merge_netcdf(parts, &temporary)?,
+        Format::Netcdf => merge_netcdf(parts, &temporary, encoding)?,
     }
     OpenOptions::new()
         .write(true)
@@ -104,6 +119,10 @@ fn assemble_blocking(parts: &[PathBuf], target: &Path, overwrite: bool) -> Resul
     .map_err(|error| error.error)
     .with_context(|| format!("failed to save assembled output to {}", target.display()))?;
 
+    Ok(())
+}
+
+fn remove_parts(parts: &[PathBuf]) {
     for part in parts {
         if let Err(error) = fs::remove_file(part) {
             eprintln!(
@@ -112,7 +131,6 @@ fn assemble_blocking(parts: &[PathBuf], target: &Path, overwrite: bool) -> Resul
             );
         }
     }
-    Ok(target.to_path_buf())
 }
 
 /// Ensures that a multipart request asks the provider for unarchived parts.
@@ -141,20 +159,73 @@ pub fn validate_multipart_request(request: &Selection) -> Result<()> {
 /// Returns an error when the inputs are incompatible, an input or output cannot
 /// be read or written, or an existing target may not be replaced.
 pub async fn assemble(parts: Vec<PathBuf>, target: PathBuf, overwrite: bool) -> Result<PathBuf> {
-    if parts.len() == 1 {
+    assemble_with_compression(parts, target, overwrite, CompressionLevel::default()).await
+}
+
+/// Assembles downloads with optional local Zstd compression. With compression enabled, even a single part is rewritten and removed after commit.
+pub async fn assemble_with_compression(
+    parts: Vec<PathBuf>,
+    target: PathBuf,
+    overwrite: bool,
+    compression: CompressionLevel,
+) -> Result<PathBuf> {
+    assemble_with_encoding(parts, target, overwrite, compression.into()).await
+}
+
+/// Assembles staged downloads and removes parts only after the output is committed.
+pub async fn assemble_with_encoding(
+    parts: Vec<PathBuf>,
+    target: PathBuf,
+    overwrite: bool,
+    encoding: Encoding,
+) -> Result<PathBuf> {
+    if parts.len() == 1 && !encoding.enabled() {
         return parts.into_iter().next().context("one part is present");
     }
-    tokio::task::spawn_blocking(move || assemble_blocking(&parts, &target, overwrite))
-        .await
-        .context("output assembly task failed")?
+    tokio::task::spawn_blocking(move || {
+        assemble_blocking(&parts, &target, overwrite, &encoding)?;
+        remove_parts(&parts);
+        Ok(target)
+    })
+    .await
+    .context("output assembly task failed")?
+}
+
+/// Compress a local `NetCDF` file, retaining the original.
+pub async fn compress_netcdf(
+    source: PathBuf,
+    target: PathBuf,
+    overwrite: bool,
+    level: CompressionLevel,
+) -> Result<PathBuf> {
+    encode_netcdf(source, target, overwrite, level.into()).await
+}
+
+/// Encode a single local file without removing the original.
+pub async fn encode_netcdf(
+    source: PathBuf,
+    target: PathBuf,
+    overwrite: bool,
+    encoding: Encoding,
+) -> Result<PathBuf> {
+    ensure!(
+        encoding.enabled(),
+        "a single input requires --pack or --compression-level 1..=22"
+    );
+    tokio::task::spawn_blocking(move || {
+        assemble_blocking(&[source], &target, overwrite, &encoding)?;
+        Ok(target)
+    })
+    .await
+    .context("NetCDF encoding task failed")?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn concatenates_grib_parts_and_removes_them() {
+    #[tokio::test]
+    async fn concatenates_grib_parts_and_removes_them() {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join(".result.part-1.grib");
         let second = directory.path().join(".result.part-2.grib");
@@ -162,15 +233,17 @@ mod tests {
         fs::write(&first, b"GRIBaaaa").unwrap();
         fs::write(&second, b"GRIBbbbb").unwrap();
 
-        assemble_blocking(&[first.clone(), second.clone()], &target, false).unwrap();
+        assemble(vec![first.clone(), second.clone()], target.clone(), false)
+            .await
+            .unwrap();
 
         assert_eq!(fs::read(target).unwrap(), b"GRIBaaaaGRIBbbbb");
         assert!(!first.exists());
         assert!(!second.exists());
     }
 
-    #[test]
-    fn creates_assembly_output_directory() {
+    #[tokio::test]
+    async fn creates_assembly_output_directory() {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.grib");
         let second = directory.path().join("second.grib");
@@ -178,13 +251,15 @@ mod tests {
         fs::write(&first, b"GRIBaaaa").unwrap();
         fs::write(&second, b"GRIBbbbb").unwrap();
 
-        assemble_blocking(&[first, second], &target, false).unwrap();
+        assemble(vec![first, second], target.clone(), false)
+            .await
+            .unwrap();
 
         assert_eq!(fs::read(target).unwrap(), b"GRIBaaaaGRIBbbbb");
     }
 
-    #[test]
-    fn existing_output_preserves_grib_parts() {
+    #[tokio::test]
+    async fn existing_output_preserves_grib_parts() {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join(".result.part-1.grib");
         let second = directory.path().join(".result.part-2.grib");
@@ -193,7 +268,11 @@ mod tests {
         fs::write(&second, b"GRIBbbbb").unwrap();
         fs::write(&target, b"existing").unwrap();
 
-        assert!(assemble_blocking(&[first.clone(), second.clone()], &target, false).is_err());
+        assert!(
+            assemble(vec![first.clone(), second.clone()], target.clone(), false)
+                .await
+                .is_err()
+        );
 
         assert_eq!(fs::read(target).unwrap(), b"existing");
         assert!(first.exists());

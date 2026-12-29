@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand};
 use colored::Colorize as _;
 use ecmwf_datastores_cli::{
     assembly,
-    config::RetrievalSpec,
+    config::{CompressionLevel, Encoding, Packing, RetrievalSpec},
     plan::{PlanSummary, PlannedRequest, build_adaptive_plan, build_plan},
     python::import_api_code,
 };
@@ -72,10 +72,18 @@ enum Command {
         connection: Connection,
     },
 
-    /// Assemble already downloaded multipart results.
+    /// Assemble downloaded parts or encode one local `NetCDF` file.
     Assemble {
-        /// Downloaded parts in plan order.
-        #[arg(required = true, num_args = 2..)]
+        /// Zstd level for `NetCDF` data (0 disables compression, 1-22 enable it).
+        #[arg(long, default_value = "0")]
+        compression_level: CompressionLevel,
+
+        /// Pack a numeric variable as i16 (default) or i32. Repeat for more fields.
+        #[arg(long = "pack", value_name = "FIELD:SCALE:OFFSET[:TYPE]")]
+        packing: Vec<Packing>,
+
+        /// Downloaded parts in plan order. A single input is retained.
+        #[arg(required = true, num_args = 1..)]
         parts: Vec<PathBuf>,
 
         /// Final assembled file.
@@ -344,8 +352,18 @@ async fn main() -> Result<()> {
         Command::Assemble {
             output,
             parts,
+            compression_level,
+            packing,
             overwrite,
-        } => assemble_command(parts, output, overwrite).await,
+        } => {
+            assemble_command(
+                parts,
+                output,
+                overwrite,
+                Encoding::new(compression_level, packing)?,
+            )
+            .await
+        }
         Command::ImportPython {
             source,
             output,
@@ -482,7 +500,12 @@ async fn import_command(source: &Path, output: Option<&Path>, overwrite: bool) -
     Ok(())
 }
 
-async fn assemble_command(parts: Vec<PathBuf>, output: PathBuf, overwrite: bool) -> Result<()> {
+async fn assemble_command(
+    mut parts: Vec<PathBuf>,
+    output: PathBuf,
+    overwrite: bool,
+    encoding: Encoding,
+) -> Result<()> {
     ensure_distinct_targets(
         parts
             .iter()
@@ -490,7 +513,11 @@ async fn assemble_command(parts: Vec<PathBuf>, output: PathBuf, overwrite: bool)
             .chain(std::iter::once(output.as_path())),
     )?;
     ensure_targets_available([output.as_path()], overwrite)?;
-    let saved = assembly::assemble(parts, output, overwrite).await?;
+    let saved = if parts.len() == 1 {
+        assembly::encode_netcdf(parts.remove(0), output, overwrite, encoding).await?
+    } else {
+        assembly::assemble_with_encoding(parts, output, overwrite, encoding).await?
+    };
     println!(
         "{} results to {}",
         "Saved".green().bold(),

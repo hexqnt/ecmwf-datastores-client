@@ -5,11 +5,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-
 use netcdf::{
     AttributeValue, Extent, NcTypeDescriptor, Variable, VariableMut,
     types::{FloatType, IntType, NcVariableType},
 };
+
+use crate::config::Encoding;
+
+mod chunks;
+mod packing;
+mod schema;
+mod zstd;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum CoordinateValue {
@@ -63,12 +69,8 @@ impl ChunkGrid {
     const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
     fn for_type<T>(shape: Vec<usize>) -> Self {
-        let mut capacity = Self::MAX_BUFFER_BYTES / std::mem::size_of::<T>();
-        let mut chunk_shape = vec![1; shape.len()];
-        for (chunk, length) in chunk_shape.iter_mut().zip(&shape).rev() {
-            *chunk = (*length).clamp(1, capacity.max(1));
-            capacity /= *chunk;
-        }
+        let mut chunk_shape = shape.clone();
+        Self::limit_shape(&mut chunk_shape, Self::MAX_BUFFER_BYTES / size_of::<T>());
         let finished = shape.contains(&0);
         let starts = vec![0; shape.len()];
         Self {
@@ -79,6 +81,22 @@ impl ChunkGrid {
         }
     }
 
+    // A clipped edge stays contiguous because all following axes fit in full.
+    fn limit_shape(shape: &mut [usize], mut capacity: usize) {
+        for length in shape.iter_mut().rev() {
+            *length = (*length).clamp(1, capacity);
+            capacity /= *length;
+        }
+    }
+
+    fn extents(&self) -> impl Iterator<Item = (usize, usize)> + Clone {
+        self.starts
+            .iter()
+            .zip(&self.shape)
+            .zip(&self.chunk_shape)
+            .map(|((&start, &length), &chunk)| (start, chunk.min(length - start)))
+    }
+
     fn next_extents(
         &mut self,
         destination_ranges: &[Range<usize>],
@@ -86,12 +104,7 @@ impl ChunkGrid {
         if self.finished {
             return None;
         }
-        let chunks = self
-            .starts
-            .iter()
-            .zip(&self.shape)
-            .zip(&self.chunk_shape)
-            .map(|((&start, &length), &chunk)| (start, chunk.min(length - start)));
+        let chunks = self.extents();
         let source = chunks
             .clone()
             .map(|(start, count)| Extent::from(start..start + count))
@@ -104,15 +117,19 @@ impl ChunkGrid {
             })
             .collect();
 
+        self.advance();
+        Some((source, destination))
+    }
+
+    fn advance(&mut self) {
         let Some(dimension) = (0..self.starts.len()).rev().find(|&dimension| {
             self.chunk_shape[dimension] < self.shape[dimension] - self.starts[dimension]
         }) else {
             self.finished = true;
-            return Some((source, destination));
+            return;
         };
         self.starts[dimension] += self.chunk_shape[dimension];
         self.starts[dimension + 1..].fill(0);
-        Some((source, destination))
     }
 }
 
@@ -125,6 +142,12 @@ struct VariablePlan {
     attributes: Vec<(String, AttributeValue)>,
 
     variable_type: NcVariableType,
+}
+
+impl VariablePlan {
+    fn is_coordinate(&self) -> bool {
+        self.dimensions.as_slice() == [self.name.as_str()]
+    }
 }
 
 #[derive(Debug)]
@@ -274,7 +297,8 @@ fn copy_variable(
     Ok(())
 }
 
-pub(super) fn merge_netcdf(parts: &[PathBuf], output: &Path) -> Result<()> {
+pub(super) fn merge_netcdf(parts: &[PathBuf], path: &Path, encoding: &Encoding) -> Result<()> {
+    zstd::register()?;
     let files = parts
         .iter()
         .map(|path| {
@@ -289,8 +313,9 @@ pub(super) fn merge_netcdf(parts: &[PathBuf], output: &Path) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     let dimensions = plan_dimensions(&part_plans)?;
-    let variables = plan_variables(&part_plans)?;
-    let mut output = netcdf::create(output).context("failed to create assembled NetCDF file")?;
+    let mut variables = plan_variables(&part_plans, parts)?;
+    packing::select(&mut variables, &encoding.packing)?;
+    let mut output = netcdf::create(path).context("failed to create assembled NetCDF file")?;
 
     if let Some(first) = part_plans.first() {
         for (name, value) in &first.attributes {
@@ -300,20 +325,61 @@ pub(super) fn merge_netcdf(parts: &[PathBuf], output: &Path) -> Result<()> {
     for dimension in &dimensions {
         output.add_dimension(&dimension.name, dimension.len)?;
     }
-    for variable in &variables {
-        let names = variable
-            .dimensions
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let mut destination =
-            output.add_variable_with_type(&variable.name, &names, &variable.variable_type)?;
-        for (name, value) in &variable.attributes {
-            destination.put_attribute(name, value.clone())?;
+    let mut writer = if encoding.enabled() {
+        let compression = encoding.compression;
+        output.close()?;
+        let layouts = schema::define(path, &variables, &dimensions, compression)?;
+        output = netcdf::append(path)?;
+        chunks::Writer::new(path, compression, layouts)?
+    } else {
+        for Definition { variable, .. } in &variables {
+            let names = variable
+                .dimensions
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let mut destination =
+                output.add_variable_with_type(&variable.name, &names, &variable.variable_type)?;
+            for (name, value) in &variable.attributes {
+                destination.put_attribute(name, value.clone())?;
+            }
         }
-    }
 
-    let mut written_ranges: HashMap<String, Vec<Vec<Range<usize>>>> = HashMap::new();
+        None
+    };
+    copy_parts(
+        &files,
+        &dimensions,
+        &mut output,
+        writer.as_mut(),
+        &variables,
+    )?;
+    drop(writer);
+    output.close()?;
+    Ok(())
+}
+
+fn copy_parts(
+    files: &[netcdf::File],
+    dimensions: &[DimensionPlan],
+    output: &mut netcdf::FileMut,
+    mut writer: Option<&mut chunks::Writer<'_>>,
+    variables: &[Definition<'_>],
+) -> Result<()> {
+    struct Region {
+        file: usize,
+        ranges: Vec<Range<usize>>,
+    }
+    let mut fields = variables
+        .iter()
+        .map(|d| {
+            (
+                d.variable.name.as_str(),
+                (d.packing.as_ref(), Vec::<Region>::new()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let mut buffer = packing::Buffer::default();
     for (file_index, file) in files.iter().enumerate() {
         for source in file.variables() {
             let name = source.name();
@@ -331,32 +397,51 @@ pub(super) fn merge_netcdf(parts: &[PathBuf], output: &Path) -> Result<()> {
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            let previous = written_ranges.entry(name.clone()).or_default();
+            let (packing, previous) = fields
+                .get_mut(name.as_str())
+                .with_context(|| format!("missing definition for `{name}`"))?;
             if let Some(existing) = previous
                 .iter()
-                .find(|existing| ranges_overlap(existing, &ranges))
+                .find(|existing| ranges_overlap(&existing.ranges, &ranges))
             {
                 ensure!(
-                    existing.as_slice() == ranges.as_slice(),
+                    existing.ranges == ranges,
                     "NetCDF variable `{name}` has partially overlapping output regions"
                 );
-                let destination = output
+                // Compare original samples before quantization can hide conflicting values.
+                let original = files[existing.file]
                     .variable(&name)
-                    .with_context(|| format!("assembled NetCDF variable `{name}` is missing"))?;
+                    .context("missing original variable")?;
+                let local = ranges.iter().map(|r| 0..r.len()).collect::<Vec<_>>();
                 ensure!(
-                    variables_equal(&source, &destination, &ranges)?,
+                    variables_equal(&source, &original, &local)?,
                     "NetCDF variable `{name}` has conflicting values in an overlapping region"
                 );
                 continue;
             }
-            let mut destination = output
-                .variable_mut(&name)
-                .with_context(|| format!("assembled NetCDF variable `{name}` is missing"))?;
-            copy_variable(&source, &mut destination, &ranges)?;
-            previous.push(ranges);
+            let encoder = packing.map(|plan| plan.encoder(&source)).transpose()?;
+            let written = match writer.as_deref_mut() {
+                Some(writer) => writer
+                    .write(&name, &source, &ranges, encoder.as_ref())
+                    .with_context(|| format!("failed to compress NetCDF variable `{name}`"))?,
+                None => false,
+            };
+            if !written {
+                let mut destination = output
+                    .variable_mut(&name)
+                    .with_context(|| format!("assembled NetCDF variable `{name}` is missing"))?;
+                if let Some(encoder) = encoder {
+                    buffer.copy(&encoder, &source, &mut destination, &ranges)?;
+                } else {
+                    copy_variable(&source, &mut destination, &ranges)?;
+                }
+            }
+            previous.push(Region {
+                file: file_index,
+                ranges,
+            });
         }
     }
-    output.close()?;
     Ok(())
 }
 
@@ -431,11 +516,24 @@ fn plan_dimension(parts: &[NetcdfPartMetadata], name: String) -> Result<Dimensio
     })
 }
 
-fn plan_variables(parts: &[NetcdfPartMetadata]) -> Result<Vec<&VariablePlan>> {
-    let mut plans: Vec<&VariablePlan> = Vec::new();
-    for part in parts {
+struct Definition<'a> {
+    path: &'a Path,
+    variable: &'a VariablePlan,
+    packing: Option<packing::Plan<'a>>,
+}
+
+fn plan_variables<'a>(
+    parts: &'a [NetcdfPartMetadata],
+    paths: &'a [PathBuf],
+) -> Result<Vec<Definition<'a>>> {
+    let mut plans: Vec<Definition<'_>> = Vec::new();
+    for (part, path) in parts.iter().zip(paths) {
         for variable in &part.variables {
-            if let Some(existing) = plans.iter().find(|plan| plan.name == variable.name) {
+            if let Some(existing) = plans
+                .iter()
+                .map(|plan| plan.variable)
+                .find(|plan| plan.name == variable.name)
+            {
                 ensure!(
                     existing.dimensions == variable.dimensions
                         && existing.variable_type == variable.variable_type
@@ -445,7 +543,11 @@ fn plan_variables(parts: &[NetcdfPartMetadata]) -> Result<Vec<&VariablePlan>> {
                 );
                 continue;
             }
-            plans.push(variable);
+            plans.push(Definition {
+                path,
+                variable,
+                packing: None,
+            });
         }
     }
     Ok(plans)

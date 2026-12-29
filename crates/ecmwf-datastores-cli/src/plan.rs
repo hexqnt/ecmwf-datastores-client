@@ -101,9 +101,6 @@ impl PlannedRequest {
 }
 
 fn part_path(base: &Path, index: usize, total: usize) -> PathBuf {
-    if total == 1 {
-        return base.to_path_buf();
-    }
     let mut filename = std::ffi::OsString::from(".");
     filename.push(
         base.file_stem()
@@ -137,7 +134,11 @@ fn finish_plan(
         .enumerate()
         .map(|(index, request)| PlannedRequest {
             request,
-            output: part_path(&base_output, index, total),
+            output: if total == 1 && !spec.encoding().enabled() {
+                base_output.clone()
+            } else {
+                part_path(&base_output, index, total)
+            },
         })
         .collect()
 }
@@ -282,5 +283,28 @@ coordinates = [[1, 2], [3, 4]]
             plan[0].selection().as_map()["coordinates"],
             json!([[1, 2], [3, 4]])
         );
+    }
+
+    #[cfg(feature = "netcdf-assembly")]
+    #[test]
+    fn compression_stages_one_download_without_changing_provider_selection() {
+        let config = "dataset='example'\noutput='out.nc'\n[request]\ndata_format='netcdf'";
+        let spec = RetrievalSpec::parse(&format!("compression_level=19\n{config}")).unwrap();
+        let plan = build_plan(&spec).unwrap();
+        assert_eq!(spec.compression_level().get(), 19);
+        assert_eq!(plan[0].output(), Path::new(".out.part-0001-of-0001.nc"));
+        assert_eq!(final_output(&spec, &plan), Path::new("out.nc"));
+        assert!(
+            !plan[0]
+                .selection()
+                .as_map()
+                .contains_key("compression_level")
+        );
+        let disabled = RetrievalSpec::parse(&format!("compression_level=0\n{config}")).unwrap();
+        assert_eq!(
+            build_plan(&disabled).unwrap()[0].output(),
+            Path::new("out.nc")
+        );
+        assert!(RetrievalSpec::parse(&format!("compression_level=23\n{config}")).is_err());
     }
 }

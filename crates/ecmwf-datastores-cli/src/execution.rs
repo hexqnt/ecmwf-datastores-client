@@ -10,7 +10,7 @@ use colored::Colorize as _;
 #[cfg(test)]
 use ecmwf_datastores_cli::plan::build_plan;
 use ecmwf_datastores_cli::{
-    config::{ExecutionConfig, RetrievalSpec},
+    config::{Encoding, ExecutionConfig, RetrievalSpec},
     plan::{PlannedRequest, final_output},
 };
 use ecmwf_datastores_client::{Client, CollectionId, Job, JobId, JobResults};
@@ -353,8 +353,12 @@ fn transfer_rate(bytes: Option<u64>, elapsed: Duration) -> Option<u64> {
     })
 }
 
-fn existing_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
-    paths.iter().filter(|path| path.exists()).cloned().collect()
+fn existing_paths(plan: &[PlannedRequest]) -> Vec<PathBuf> {
+    plan.iter()
+        .map(PlannedRequest::output)
+        .filter(|path| path.exists())
+        .map(Path::to_path_buf)
+        .collect()
 }
 
 async fn submit_request(
@@ -411,26 +415,18 @@ pub async fn retrieve_command(
     }
     let final_output = final_output(&spec, &plan);
     let journal_path = report_path.map(event_log_path);
-    let output_paths = plan
+    let needs_assembly = plan.len() > 1 || spec.encoding().enabled();
+    let targets = plan
         .iter()
-        .map(|request| request.output().to_path_buf())
-        .collect::<Vec<_>>();
-    let distinct_final_output = (plan.len() > 1).then_some(final_output.as_path());
+        .map(PlannedRequest::output)
+        .chain(needs_assembly.then_some(final_output.as_path()));
     ensure_distinct_targets(
-        output_paths
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(distinct_final_output)
+        targets
+            .clone()
             .chain(report_path)
             .chain(journal_path.as_deref()),
     )?;
-    ensure_targets_available(
-        output_paths
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(distinct_final_output),
-        overwrite,
-    )?;
+    ensure_targets_available(targets, overwrite)?;
     if let Some(path) = report_path {
         ensure_targets_available(
             std::iter::once(path).chain(journal_path.as_deref()),
@@ -459,23 +455,21 @@ pub async fn retrieve_command(
     if let Err(error) = execution.run(&plan, &mut report).await {
         progress.fail();
         if let Some(report) = &mut report {
-            report.failed(
-                FailurePhase::Downloading,
-                &error,
-                existing_paths(&output_paths),
-            );
+            report.failed(FailurePhase::Downloading, &error, existing_paths(&plan));
         }
         persist_report_best_effort(report_path, report.as_ref(), "after failure").await;
         return Err(error);
     }
-    if let Err(error) = assemble_downloads(
-        &output_paths,
-        &final_output,
-        overwrite,
-        report_path,
-        &mut report,
-    )
-    .await
+    if needs_assembly
+        && let Err(error) = assemble_downloads(
+            &plan,
+            &final_output,
+            spec.into_encoding(),
+            overwrite,
+            report_path,
+            &mut report,
+        )
+        .await
     {
         progress.fail();
         return Err(error);
@@ -537,24 +531,28 @@ async fn wait_for_results(index: usize, mut job: Job) -> ProcessingOutcome {
 }
 
 async fn assemble_downloads(
-    output_paths: &[PathBuf],
+    plan: &[PlannedRequest],
     final_output: &Path,
+    encoding: Encoding,
     overwrite: bool,
     report_path: Option<&Path>,
     report: &mut Option<RetrievalReport>,
 ) -> Result<()> {
-    if output_paths.len() > 1 {
-        if let Some(report) = report.as_mut() {
-            report.assembling();
-        }
-        persist_report_best_effort(report_path, report.as_ref(), "before assembly").await;
+    if let Some(report) = report.as_mut() {
+        report.assembling();
     }
+    persist_report_best_effort(report_path, report.as_ref(), "before assembly").await;
+    let parts = plan
+        .iter()
+        .map(|request| request.output().to_path_buf())
+        .collect();
     if let Err(error) =
-        assembly::assemble(output_paths.to_vec(), final_output.to_path_buf(), overwrite).await
+        assembly::assemble_with_encoding(parts, final_output.to_path_buf(), overwrite, encoding)
+            .await
     {
         let error = error.context("failed to assemble downloaded parts");
         if let Some(report) = report.as_mut() {
-            report.failed(FailurePhase::Assembly, &error, existing_paths(output_paths));
+            report.failed(FailurePhase::Assembly, &error, existing_paths(plan));
         }
         persist_report_best_effort(report_path, report.as_ref(), "after failure").await;
         return Err(error);

@@ -13,6 +13,49 @@ use ecmwf_datastores_client::{
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
+mod encoding;
+pub use encoding::{Encoding, PackedType, Packing};
+
+/// Local `NetCDF` Zstd level. Zero preserves the default download behavior.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "u8")]
+pub struct CompressionLevel(u8);
+
+impl CompressionLevel {
+    /// Whether to recompress the result.
+    pub const fn enabled(self) -> bool {
+        self.0 != 0
+    }
+
+    /// The validated Zstd level, or zero when disabled.
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for CompressionLevel {
+    type Error = &'static str;
+
+    fn try_from(level: u8) -> Result<Self, Self::Error> {
+        match level {
+            0 => Ok(Self::default()),
+            1..=22 if cfg!(feature = "netcdf-assembly") => Ok(Self(level)),
+            1..=22 => Err("compression requires the netcdf-assembly feature"),
+            _ => Err("compression_level must be in 0..=22"),
+        }
+    }
+}
+
+impl std::str::FromStr for CompressionLevel {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .parse::<u8>()
+            .map_err(|_| "expected a compression level in 0..=22")?
+            .try_into()
+    }
+}
+
 /// Planning types shared with library consumers.
 pub use ecmwf_datastores_client::planning::{
     DEFAULT_MAX_ITEMS, DEFAULT_MAX_REQUESTS, DatasetProfile, GeographicArea as BoundingBox,
@@ -27,6 +70,11 @@ pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 1;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSpec {
+    #[serde(default)]
+    compression_level: CompressionLevel,
+    #[serde(default)]
+    packing: Vec<Packing>,
+
     bbox: Option<RawBoundingBox>,
 
     time: Option<RawTimeRange>,
@@ -85,6 +133,8 @@ struct RawBoundingBox {
 /// Parsed retrieval configuration with validated structural invariants.
 #[derive(Debug, Clone)]
 pub struct RetrievalSpec {
+    encoding: Encoding,
+
     output: Option<PathBuf>,
 
     request: PlanningRequest,
@@ -95,6 +145,21 @@ pub struct RetrievalSpec {
 }
 
 impl RetrievalSpec {
+    /// Local `NetCDF` compression applied after downloading.
+    pub const fn compression_level(&self) -> CompressionLevel {
+        self.encoding.compression
+    }
+
+    /// Local output settings, never sent to the provider.
+    pub const fn encoding(&self) -> &Encoding {
+        &self.encoding
+    }
+
+    /// Take the local output settings once retrieval is complete.
+    pub fn into_encoding(self) -> Encoding {
+        self.encoding
+    }
+
     /// Returns the structured bounding box, when specified.
     pub const fn bbox(&self) -> Option<BoundingBox> {
         self.request.area()
@@ -220,6 +285,20 @@ impl TryFrom<RawSpec> for RetrievalSpec {
             bail!("request{path} must not be an empty array");
         }
         let request = Selection::try_from(request)?;
+        let encoding = Encoding::new(raw.compression_level, raw.packing)?;
+        if encoding.enabled() {
+            let fields = request.as_map();
+            if fields
+                .get("download_format")
+                .is_some_and(|v| v != "unarchived")
+                || fields
+                    .get("data_format")
+                    .or_else(|| fields.get("format"))
+                    .is_some_and(|v| matches!(v.as_str(), Some("grib" | "grib2")))
+            {
+                bail!("local output encoding requires unarchived NetCDF data");
+            }
+        }
         let mut request = PlanningRequest::new(dataset, request);
         if let Some(time) = time {
             request = request.with_time_range(time);
@@ -228,6 +307,7 @@ impl TryFrom<RawSpec> for RetrievalSpec {
             request = request.with_area(area);
         }
         Ok(Self {
+            encoding,
             output: raw.output,
             request,
             planner: Planner::new()

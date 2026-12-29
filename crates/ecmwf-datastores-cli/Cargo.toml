@@ -10,7 +10,13 @@ publish = false
 
 [features]
 default = ["netcdf-assembly"]
-netcdf-assembly = ["dep:netcdf"]
+netcdf-assembly = [
+    "dep:hdf5-metno-sys",
+    "dep:netcdf",
+    "dep:netcdf-sys",
+    "dep:rayon",
+    "dep:zstd-safe",
+]
 
 [[bin]]
 name = "ecmwf-datastores"
@@ -25,15 +31,22 @@ colored = "3.1.1"
 console = "0.16.6"
 ecmwf-datastores-client = { path = "../.." }
 env_logger = "0.11"
+hdf5-metno-sys = { version = "0.12.8", optional = true }
 indicatif = "0.18.6"
 netcdf = { version = "0.12.1", default-features = false, features = [
     "static",
 ], optional = true }
+netcdf-sys = { version = "0.9.2", optional = true }
+rayon = { version = "1.12", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }
 toml = "1.1"
+zstd-safe = { version = "8.5", default-features = false, features = [
+    "experimental",
+    "std",
+], optional = true }
 
 [dev-dependencies]
 approx = "0.5.1"

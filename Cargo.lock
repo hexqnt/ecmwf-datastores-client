@@ -599,13 +599,17 @@ dependencies = [
  "criterion",
  "ecmwf-datastores-client",
  "env_logger",
+ "hdf5-metno-sys",
  "indicatif",
  "netcdf",
+ "netcdf-sys",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "toml",
+ "zstd-safe",
 ]
 
 [[package]]
